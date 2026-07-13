@@ -1,5 +1,6 @@
 import {
   EventId,
+  type CanonicalRequestType,
   type OpenCodeSettings,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -21,7 +22,16 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import type { OpencodeClient, Part, PermissionRequest, QuestionRequest } from "@opencode-ai/sdk/v2";
+import type {
+  Agent,
+  AgentPartInput,
+  Command,
+  OpencodeClient,
+  Part,
+  PermissionRequest,
+  PermissionRuleset,
+  QuestionRequest,
+} from "@opencode-ai/sdk/v2";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
@@ -77,6 +87,10 @@ interface OpenCodeSessionContext {
   readonly partById: Map<string, Part>;
   readonly emittedTextByPartId: Map<string, string>;
   readonly completedAssistantPartIds: Set<string>;
+  readonly availableAgents: Map<string, Agent>;
+  readonly availableCommands: Set<string>;
+  readonly interceptedQuestionIds: Set<string>;
+  permissionSignature: string;
   readonly turns: Array<OpenCodeTurnSnapshot>;
   activeTurnId: TurnId | undefined;
   activeAgent: string | undefined;
@@ -176,19 +190,84 @@ function toToolLifecycleItemType(toolName: string): ToolLifecycleItemType {
   return "dynamic_tool_call";
 }
 
-function mapPermissionToRequestType(
-  permission: string,
-): "command_execution_approval" | "file_read_approval" | "file_change_approval" | "unknown" {
+function mapPermissionToRequestType(permission: string): CanonicalRequestType {
   switch (permission) {
     case "bash":
+    case "shell":
       return "command_execution_approval";
     case "read":
+    case "list":
+    case "glob":
+    case "grep":
       return "file_read_approval";
     case "edit":
+    case "write":
+    case "patch":
       return "file_change_approval";
     default:
-      return "unknown";
+      return "dynamic_tool_call";
   }
+}
+
+export function toOpenCodeAgentParts(
+  text: string,
+  agents: ReadonlyMap<string, Agent>,
+): ReadonlyArray<AgentPartInput> {
+  const parts: AgentPartInput[] = [];
+  const seen = new Set<string>();
+  const mentions = /(^|[\s([{'"])@([\w:.-]+)/g;
+  for (const match of text.matchAll(mentions)) {
+    const name = match[2];
+    const agent = name ? agents.get(name) : undefined;
+    if (!name || !agent || agent.hidden || agent.mode === "primary" || seen.has(name)) continue;
+    seen.add(name);
+    const start = (match.index ?? 0) + (match[1] ?? "").length;
+    const value = `@${name}`;
+    parts.push({ type: "agent", name, source: { value, start, end: start + value.length } });
+  }
+  return parts;
+}
+
+export function parseOpenCodeSlashCommand(
+  text: string,
+  commands: ReadonlySet<string>,
+): { readonly command: string; readonly arguments: string } | undefined {
+  const match = text.trim().match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
+  const command = match?.[1];
+  if (!command || !commands.has(command)) return undefined;
+  return { command, arguments: match?.[2]?.trim() ?? "" };
+}
+
+function buildTurnPermissionRules(
+  runtimeMode: ProviderSession["runtimeMode"],
+  interactionMode: "default" | "plan" | undefined,
+): PermissionRuleset {
+  const runtimeRules = buildOpenCodePermissionRules(runtimeMode);
+  if (interactionMode !== "plan") return runtimeRules;
+  // Do not carry full-access's wildcard allow into Plan mode: OpenCode merges
+  // session rules after agent rules, so it would otherwise override the Plan
+  // agent's native edit and subagent restrictions. Workspace mode keeps its
+  // approval policy and adds stricter Plan-specific overrides last.
+  const base = runtimeMode === "full-access" ? [] : runtimeRules;
+  return [
+    ...base,
+    { permission: "bash", pattern: "*", action: "ask" },
+    { permission: "edit", pattern: "*", action: "deny" },
+  ];
+}
+
+function permissionRulesSignature(rules: PermissionRuleset): string {
+  return rules
+    .map((rule) => `${rule.permission}\u0000${rule.pattern}\u0000${rule.action}`)
+    .join("\u0001");
+}
+
+function planPathFromQuestion(request: QuestionRequest): string | undefined {
+  for (const question of request.questions) {
+    const match = question.question.match(/Plan at (.+?) is complete\./i);
+    if (match?.[1]?.trim()) return match[1].trim();
+  }
+  return undefined;
 }
 
 function mapPermissionDecision(reply: "once" | "always" | "reject"): string {
@@ -642,6 +721,23 @@ export function makeOpenCodeAdapter(
       }
     });
 
+    const completeActiveTurn = Effect.fn("completeOpenCodeTurn")(function* (
+      context: OpenCodeSessionContext,
+      raw: unknown,
+    ) {
+      const turnId = context.activeTurnId;
+      if (!turnId) return;
+      context.activeTurnId = undefined;
+      context.activeAgent = undefined;
+      context.activeVariant = undefined;
+      yield* updateProviderSession(context, { status: "ready" }, { clearActiveTurnId: true });
+      yield* emit({
+        ...(yield* buildEventBase({ threadId: context.session.threadId, turnId, raw })),
+        type: "turn.completed",
+        payload: { state: "completed" },
+      });
+    });
+
     const handleSubscribedEvent = Effect.fn("handleSubscribedEvent")(function* (
       context: OpenCodeSessionContext,
       event: OpenCodeSubscribedEvent,
@@ -669,6 +765,34 @@ export function makeOpenCodeAdapter(
         case "message.updated": {
           context.messageRoleById.set(event.properties.info.id, event.properties.info.role);
           if (event.properties.info.role === "assistant") {
+            const tokens = event.properties.info.tokens;
+            if (tokens) {
+              const usedTokens = tokens.input + tokens.output + tokens.reasoning;
+              yield* emit({
+                ...(yield* buildEventBase({
+                  threadId: context.session.threadId,
+                  turnId,
+                  raw: event,
+                })),
+                type: "thread.token-usage.updated",
+                payload: {
+                  usage: {
+                    usedTokens,
+                    totalProcessedTokens: tokens.total ?? usedTokens,
+                    inputTokens: tokens.input,
+                    cachedInputTokens: tokens.cache.read,
+                    outputTokens: tokens.output,
+                    reasoningOutputTokens: tokens.reasoning,
+                    lastUsedTokens: usedTokens,
+                    lastInputTokens: tokens.input,
+                    lastCachedInputTokens: tokens.cache.read,
+                    lastOutputTokens: tokens.output,
+                    lastReasoningOutputTokens: tokens.reasoning,
+                    compactsAutomatically: true,
+                  },
+                },
+              });
+            }
             for (const part of context.partById.values()) {
               if (part.messageID !== event.properties.info.id) {
                 continue;
@@ -802,6 +926,7 @@ export function makeOpenCodeAdapter(
         }
 
         case "permission.replied": {
+          const request = context.pendingPermissions.get(event.properties.requestID);
           context.pendingPermissions.delete(event.properties.requestID);
           yield* emit({
             ...(yield* buildEventBase({
@@ -812,7 +937,9 @@ export function makeOpenCodeAdapter(
             })),
             type: "request.resolved",
             payload: {
-              requestType: "unknown",
+              requestType: request
+                ? mapPermissionToRequestType(request.permission)
+                : "dynamic_tool_call",
               decision: mapPermissionDecision(event.properties.reply),
             },
           });
@@ -820,6 +947,45 @@ export function makeOpenCodeAdapter(
         }
 
         case "question.asked": {
+          const planPath = planPathFromQuestion(event.properties);
+          const planTool = event.properties.tool
+            ? [...context.partById.values()].find(
+                (part) =>
+                  part.type === "tool" &&
+                  part.callID === event.properties.tool?.callID &&
+                  part.tool === "plan_exit",
+              )
+            : undefined;
+          if (turnId && planPath && (planTool || context.activeAgent === "plan")) {
+            const planExit = yield* Effect.exit(
+              runOpenCodeSdk("file.readPlan", () => context.client.file.read({ path: planPath })),
+            );
+            if (Exit.isSuccess(planExit) && planExit.value.data?.type === "text") {
+              const planMarkdown = planExit.value.data.content.trim();
+              if (planMarkdown.length > 0) {
+                context.interceptedQuestionIds.add(event.properties.id);
+                yield* emit({
+                  ...(yield* buildEventBase({
+                    threadId: context.session.threadId,
+                    turnId,
+                    raw: event,
+                  })),
+                  type: "turn.proposed.completed",
+                  payload: { planMarkdown },
+                });
+                yield* runOpenCodeSdk("question.replyPlanExit", () =>
+                  context.client.question.reply({
+                    requestID: event.properties.id,
+                    answers: event.properties.questions.map((question) => [
+                      question.options.find((option) => option.label.toLowerCase() === "no")
+                        ?.label ?? "No",
+                    ]),
+                  }),
+                ).pipe(Effect.ignore({ log: true }));
+                break;
+              }
+            }
+          }
           context.pendingQuestions.set(event.properties.id, event.properties);
           yield* emit({
             ...(yield* buildEventBase({
@@ -837,6 +1003,7 @@ export function makeOpenCodeAdapter(
         }
 
         case "question.replied": {
+          if (context.interceptedQuestionIds.delete(event.properties.requestID)) break;
           const request = context.pendingQuestions.get(event.properties.requestID);
           context.pendingQuestions.delete(event.properties.requestID);
           const answers = Object.fromEntries(
@@ -859,6 +1026,7 @@ export function makeOpenCodeAdapter(
         }
 
         case "question.rejected": {
+          if (context.interceptedQuestionIds.delete(event.properties.requestID)) break;
           context.pendingQuestions.delete(event.properties.requestID);
           yield* emit({
             ...(yield* buildEventBase({
@@ -870,6 +1038,61 @@ export function makeOpenCodeAdapter(
             type: "user-input.resolved",
             payload: { answers: {} },
           });
+          break;
+        }
+
+        case "todo.updated": {
+          yield* emit({
+            ...(yield* buildEventBase({ threadId: context.session.threadId, turnId, raw: event })),
+            type: "turn.plan.updated",
+            payload: {
+              plan: event.properties.todos.map((todo) => ({
+                step: todo.content,
+                status:
+                  todo.status === "completed" || todo.status === "cancelled"
+                    ? ("completed" as const)
+                    : todo.status === "in_progress"
+                      ? ("inProgress" as const)
+                      : ("pending" as const),
+              })),
+            },
+          });
+          break;
+        }
+
+        case "session.diff": {
+          const unifiedDiff = event.properties.diff
+            .flatMap((file) => (file.patch ? [file.patch] : []))
+            .join("\n");
+          if (unifiedDiff.length > 0) {
+            yield* emit({
+              ...(yield* buildEventBase({
+                threadId: context.session.threadId,
+                turnId,
+                raw: event,
+              })),
+              type: "turn.diff.updated",
+              payload: { unifiedDiff },
+            });
+          }
+          break;
+        }
+
+        case "session.compacted": {
+          yield* emit({
+            ...(yield* buildEventBase({ threadId: context.session.threadId, turnId, raw: event })),
+            type: "item.completed",
+            payload: {
+              itemType: "context_compaction",
+              status: "completed",
+              title: "Context compacted",
+            },
+          });
+          break;
+        }
+
+        case "session.idle": {
+          yield* completeActiveTurn(context, event);
           break;
         }
 
@@ -898,19 +1121,7 @@ export function makeOpenCodeAdapter(
           }
 
           if (event.properties.status.type === "idle" && turnId) {
-            context.activeTurnId = undefined;
-            yield* updateProviderSession(context, { status: "ready" }, { clearActiveTurnId: true });
-            yield* emit({
-              ...(yield* buildEventBase({
-                threadId: context.session.threadId,
-                turnId,
-                raw: event,
-              })),
-              type: "turn.completed",
-              payload: {
-                state: "completed",
-              },
-            });
+            yield* completeActiveTurn(context, event);
           }
           break;
         }
@@ -919,6 +1130,8 @@ export function makeOpenCodeAdapter(
           const message = sessionErrorMessage(event.properties.error);
           const activeTurnId = context.activeTurnId;
           context.activeTurnId = undefined;
+          context.activeAgent = undefined;
+          context.activeVariant = undefined;
           yield* updateProviderSession(
             context,
             {
@@ -1070,10 +1283,24 @@ export function makeOpenCodeAdapter(
                   }),
                 );
               }
+              const [agents, commands] = yield* Effect.all(
+                [
+                  runOpenCodeSdk("app.agents", () => client.app.agents()).pipe(
+                    Effect.map((result) => result.data ?? []),
+                    Effect.orElseSucceed(() => [] as ReadonlyArray<Agent>),
+                  ),
+                  runOpenCodeSdk("command.list", () => client.command.list()).pipe(
+                    Effect.map((result) => result.data ?? []),
+                    Effect.orElseSucceed(() => [] as ReadonlyArray<Command>),
+                  ),
+                ],
+                { concurrency: "unbounded" },
+              );
+              const initialPermissions = buildOpenCodePermissionRules(input.runtimeMode);
               const openCodeSession = yield* runOpenCodeSdk("session.create", () =>
                 client.session.create({
-                  title: `T3 Code ${input.threadId}`,
-                  permission: buildOpenCodePermissionRules(input.runtimeMode),
+                  title: `r3 code ${input.threadId}`,
+                  ...(initialPermissions.length > 0 ? { permission: initialPermissions } : {}),
                 }),
               );
               if (!openCodeSession.data) {
@@ -1087,6 +1314,9 @@ export function makeOpenCodeAdapter(
                 server,
                 client,
                 openCodeSession: openCodeSession.data,
+                agents,
+                commands,
+                initialPermissions,
               };
             }).pipe(Effect.provideService(Scope.Scope, sessionScope)),
           );
@@ -1137,6 +1367,12 @@ export function makeOpenCodeAdapter(
           emittedTextByPartId: new Map(),
           messageRoleById: new Map(),
           completedAssistantPartIds: new Set(),
+          availableAgents: new Map(started.agents.map((agent) => [agent.name, agent])),
+          availableCommands: new Set(
+            started.commands.map((command) => command.name.replace(/^\/+/, "")),
+          ),
+          interceptedQuestionIds: new Set(),
+          permissionSignature: permissionRulesSignature(started.initialPermissions),
           turns: [],
           activeTurnId: undefined,
           activeAgent: undefined,
@@ -1211,11 +1447,31 @@ export function makeOpenCodeAdapter(
         });
       }
 
-      const agent = getModelSelectionStringOptionValue(modelSelection, "agent");
+      const selectedAgent = getModelSelectionStringOptionValue(modelSelection, "agent");
+      const agent =
+        input.interactionMode === "plan"
+          ? "plan"
+          : input.interactionMode === "default" && selectedAgent === "plan"
+            ? "build"
+            : selectedAgent;
       const variant = getModelSelectionStringOptionValue(modelSelection, "variant");
+      const permissions = buildTurnPermissionRules(
+        context.session.runtimeMode,
+        input.interactionMode,
+      );
+      const permissionSignature = permissionRulesSignature(permissions);
+      if (permissionSignature !== context.permissionSignature) {
+        yield* runOpenCodeSdk("session.updatePermissions", () =>
+          context.client.session.update({
+            sessionID: context.openCodeSessionId,
+            permission: permissions,
+          }),
+        ).pipe(Effect.mapError(toRequestError));
+        context.permissionSignature = permissionSignature;
+      }
 
       context.activeTurnId = turnId;
-      context.activeAgent = agent ?? (input.interactionMode === "plan" ? "plan" : undefined);
+      context.activeAgent = agent;
       context.activeVariant = variant;
       yield* updateProviderSession(
         context,
@@ -1238,50 +1494,75 @@ export function makeOpenCodeAdapter(
         });
       }
 
-      yield* runOpenCodeSdk("session.promptAsync", () =>
-        context.client.session.promptAsync({
-          sessionID: context.openCodeSessionId,
-          model: parsedModel,
-          ...(context.activeAgent ? { agent: context.activeAgent } : {}),
-          ...(context.activeVariant ? { variant: context.activeVariant } : {}),
-          parts: [...(text ? [{ type: "text" as const, text }] : []), ...fileParts],
-        }),
-      ).pipe(
-        Effect.mapError(toRequestError),
+      const slashCommand = text
+        ? parseOpenCodeSlashCommand(text, context.availableCommands)
+        : undefined;
+      const agentParts = text ? toOpenCodeAgentParts(text, context.availableAgents) : [];
+      const handleSubmissionError = (requestError: ProviderAdapterRequestError) =>
         // On failure of a fresh turn: clear active-turn state, flip the
         // session back to ready with lastError set, emit turn.aborted, then
         // let the typed error propagate. We don't need to rebuild the error
         // here — `toRequestError` already produced the right shape. A failed
         // steer leaves the still-running original turn untouched.
-        Effect.tapError((requestError) =>
-          steeringTurnId !== undefined
-            ? Effect.void
-            : Effect.gen(function* () {
-                context.activeTurnId = undefined;
-                context.activeAgent = undefined;
-                context.activeVariant = undefined;
-                yield* updateProviderSession(
-                  context,
-                  {
-                    status: "ready",
-                    model: modelSelection?.model ?? context.session.model,
-                    lastError: requestError.detail,
-                  },
-                  { clearActiveTurnId: true },
-                );
-                yield* emit({
-                  ...(yield* buildEventBase({
-                    threadId: input.threadId,
-                    turnId,
-                  })),
-                  type: "turn.aborted",
-                  payload: {
-                    reason: requestError.detail,
-                  },
-                });
-              }),
-        ),
-      );
+        steeringTurnId !== undefined
+          ? Effect.void
+          : Effect.gen(function* () {
+              context.activeTurnId = undefined;
+              context.activeAgent = undefined;
+              context.activeVariant = undefined;
+              yield* updateProviderSession(
+                context,
+                {
+                  status: "ready",
+                  model: modelSelection?.model ?? context.session.model,
+                  lastError: requestError.detail,
+                },
+                { clearActiveTurnId: true },
+              );
+              yield* emit({
+                ...(yield* buildEventBase({
+                  threadId: input.threadId,
+                  turnId,
+                })),
+                type: "turn.aborted",
+                payload: {
+                  reason: requestError.detail,
+                },
+              });
+            });
+
+      if (slashCommand) {
+        yield* runOpenCodeSdk("session.command", () =>
+          context.client.session.command({
+            sessionID: context.openCodeSessionId,
+            command: slashCommand.command,
+            arguments: slashCommand.arguments,
+            ...(modelSelection?.model ? { model: modelSelection.model } : {}),
+            ...(context.activeAgent ? { agent: context.activeAgent } : {}),
+            ...(context.activeVariant ? { variant: context.activeVariant } : {}),
+            ...(fileParts.length > 0 ? { parts: fileParts } : {}),
+          }),
+        ).pipe(
+          Effect.mapError(toRequestError),
+          Effect.tapError(handleSubmissionError),
+          Effect.catch(() => Effect.void),
+          Effect.forkIn(context.sessionScope),
+        );
+      } else {
+        yield* runOpenCodeSdk("session.promptAsync", () =>
+          context.client.session.promptAsync({
+            sessionID: context.openCodeSessionId,
+            model: parsedModel,
+            ...(context.activeAgent ? { agent: context.activeAgent } : {}),
+            ...(context.activeVariant ? { variant: context.activeVariant } : {}),
+            parts: [
+              ...(text ? [{ type: "text" as const, text }] : []),
+              ...agentParts,
+              ...fileParts,
+            ],
+          }),
+        ).pipe(Effect.mapError(toRequestError), Effect.tapError(handleSubmissionError));
+      }
 
       return {
         threadId: input.threadId,

@@ -939,14 +939,32 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerMenuItems = useMemo<ComposerCommandItem[]>(() => {
     if (!composerTrigger) return [];
     if (composerTrigger.kind === "path") {
-      return workspaceEntries.entries.map((entry) => ({
+      const query = composerTrigger.query.trim().toLowerCase();
+      const agentItems = (selectedProviderStatus?.agents ?? [])
+        .filter((agent) => {
+          if (!query) return true;
+          return (
+            agent.name.toLowerCase().includes(query) ||
+            agent.description?.toLowerCase().includes(query)
+          );
+        })
+        .map((agent) => ({
+          id: `agent:${selectedProvider}:${agent.name}`,
+          type: "agent" as const,
+          provider: selectedProvider,
+          agent,
+          label: `@${agent.name}`,
+          description: agent.description ?? "Delegate work to this OpenCode agent",
+        }));
+      const pathItems = workspaceEntries.entries.map((entry) => ({
         id: `path:${entry.kind}:${entry.path}`,
-        type: "path",
+        type: "path" as const,
         path: entry.path,
         pathKind: entry.kind,
         label: basenameOfPath(entry.path),
         description: entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))),
       }));
+      return [...agentItems, ...pathItems];
     }
     if (composerTrigger.kind === "slash-command") {
       const builtInSlashCommandItems = [
@@ -1554,6 +1572,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       const { snapshot, trigger } = resolveActiveComposerTrigger();
       if (!trigger) return;
+      if (item.type === "agent") {
+        const replacement = `@${item.agent.name} `;
+        const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+          snapshot.value,
+          trigger.rangeEnd,
+          replacement,
+        );
+        const applied = applyPromptReplacement(
+          trigger.rangeStart,
+          replacementRangeEnd,
+          replacement,
+          { expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd) },
+        );
+        if (applied) setComposerHighlightedItemId(null);
+        return;
+      }
       if (item.type === "path") {
         const replacement = `${serializeComposerFileLink(item.path)} `;
         const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
@@ -2415,7 +2449,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             )}`
                           : phase === "disconnected"
                             ? "Ask for follow-up changes or attach images"
-                            : "Ask anything, @tag files/folders, $use skills, or / for commands"
+                            : "Ask anything, @tag files/folders or agents, $use skills, or / for commands"
                 }
                 disabled={
                   isConnecting ||

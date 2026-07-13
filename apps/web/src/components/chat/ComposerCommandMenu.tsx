@@ -1,6 +1,7 @@
 import {
   type ProjectEntry,
   type ProviderDriverKind,
+  type ServerProviderAgent,
   type ServerProviderSkill,
   type ServerProviderSlashCommand,
 } from "@t3tools/contracts";
@@ -21,6 +22,14 @@ import {
 import { PierreEntryIcon } from "./PierreEntryIcon";
 
 export type ComposerCommandItem =
+  | {
+      id: string;
+      type: "agent";
+      provider: ProviderDriverKind;
+      agent: ServerProviderAgent;
+      label: string;
+      description: string;
+    }
   | {
       id: string;
       type: "path";
@@ -85,6 +94,14 @@ function groupCommandItems(
 ): ComposerCommandGroup[] {
   if (triggerKind === "skill") {
     return items.length > 0 ? [{ id: "skills", label: "Skills", items }] : [];
+  }
+  if (triggerKind === "path") {
+    const agentItems = items.filter((item) => item.type === "agent");
+    const pathItems = items.filter((item) => item.type === "path");
+    return [
+      ...(agentItems.length > 0 ? [{ id: "agents", label: "Agents", items: agentItems }] : []),
+      ...(pathItems.length > 0 ? [{ id: "paths", label: "Files", items: pathItems }] : []),
+    ];
   }
   if (triggerKind !== "slash-command" || !groupSlashCommandSections) {
     return [{ id: "default", label: null, items }];
@@ -235,6 +252,9 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
         />
       ) : null}
       {props.item.type === "slash-command" ? (
+        <BotIcon className="size-4 shrink-0 text-muted-foreground/80" />
+      ) : null}
+      {props.item.type === "agent" ? (
         <BotIcon className="size-4 shrink-0 text-muted-foreground/80" />
       ) : null}
       {props.item.type === "provider-slash-command" ? (

@@ -38,6 +38,8 @@ const runtimeMock = {
     inventory: {
       providerList: { connected: [] as string[], all: [] as unknown[], default: {} },
       agents: [] as unknown[],
+      commands: [] as unknown[],
+      skills: [] as unknown[],
     } as unknown,
   },
   reset() {
@@ -48,6 +50,8 @@ const runtimeMock = {
     this.state.inventory = {
       providerList: { connected: [], all: [] as unknown[], default: {} },
       agents: [] as unknown[],
+      commands: [] as unknown[],
+      skills: [] as unknown[],
     };
   },
 };
@@ -171,6 +175,28 @@ it.layer(testLayer)("checkOpenCodeProviderStatus", (it) => {
         agents: [
           { name: "build", hidden: false, mode: "primary" },
           { name: "plan", hidden: false, mode: "primary" },
+          {
+            name: "explore",
+            hidden: false,
+            mode: "subagent",
+            description: "Search the codebase",
+          },
+        ],
+        commands: [
+          {
+            name: "review",
+            description: "Review the current changes",
+            template: "Review",
+            hints: ["[focus]"],
+          },
+        ],
+        skills: [
+          {
+            name: "release",
+            description: "Prepare a release",
+            location: "/tmp/skills/release/SKILL.md",
+            content: "release instructions",
+          },
         ],
       };
 
@@ -194,6 +220,30 @@ it.layer(testLayer)("checkOpenCodeProviderStatus", (it) => {
         agentDescriptor.options.find((option) => option.isDefault === true)?.id,
         "build",
       );
+      NodeAssert.equal(snapshot.showInteractionModeToggle, true);
+      NodeAssert.deepEqual(snapshot.slashCommands, [
+        {
+          name: "review",
+          description: "Review the current changes",
+          input: { hint: "[focus]" },
+        },
+      ]);
+      NodeAssert.deepEqual(snapshot.skills, [
+        {
+          name: "release",
+          description: "Prepare a release",
+          path: "/tmp/skills/release/SKILL.md",
+          enabled: true,
+          shortDescription: "Prepare a release",
+        },
+      ]);
+      NodeAssert.deepEqual(snapshot.agents, [
+        {
+          name: "explore",
+          mode: "subagent",
+          description: "Search the codebase",
+        },
+      ]);
     }),
   );
 

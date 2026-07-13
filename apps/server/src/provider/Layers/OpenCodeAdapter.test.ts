@@ -33,6 +33,8 @@ import {
   appendOpenCodeAssistantTextDelta,
   makeOpenCodeAdapter,
   mergeOpenCodeAssistantText,
+  parseOpenCodeSlashCommand,
+  toOpenCodeAgentParts,
 } from "./OpenCodeAdapter.ts";
 
 // Test-local service tag so the rest of the file can keep using `yield* OpenCodeAdapter`.
@@ -59,6 +61,8 @@ const runtimeMock = {
     closeCalls: [] as string[],
     revertCalls: [] as Array<{ sessionID: string; messageID?: string }>,
     promptCalls: [] as Array<unknown>,
+    commandCalls: [] as Array<unknown>,
+    permissionUpdates: [] as Array<unknown>,
     promptAsyncError: null as Error | null,
     closeError: null as Error | null,
     messages: [] as MessageEntry[],
@@ -72,6 +76,8 @@ const runtimeMock = {
     this.state.closeCalls.length = 0;
     this.state.revertCalls.length = 0;
     this.state.promptCalls.length = 0;
+    this.state.commandCalls.length = 0;
+    this.state.permissionUpdates.length = 0;
     this.state.promptAsyncError = null;
     this.state.closeError = null;
     this.state.messages = [];
@@ -138,6 +144,13 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
             throw runtimeMock.state.promptAsyncError;
           }
         },
+        command: async (input: unknown) => {
+          runtimeMock.state.commandCalls.push(input);
+        },
+        update: async (input: unknown) => {
+          runtimeMock.state.permissionUpdates.push(input);
+          return { data: { id: `${baseUrl}/session` } };
+        },
         messages: async () => ({ data: runtimeMock.state.messages }),
         revert: async ({ sessionID, messageID }: { sessionID: string; messageID?: string }) => {
           runtimeMock.state.revertCalls.push({
@@ -157,6 +170,30 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
               ? runtimeMock.state.messages.slice(0, targetIndex + 1)
               : runtimeMock.state.messages;
         },
+      },
+      app: {
+        agents: async () => ({
+          data: [
+            {
+              name: "explore",
+              description: "Search the codebase",
+              mode: "subagent",
+              permission: [],
+              options: {},
+            },
+          ],
+        }),
+      },
+      command: {
+        list: async () => ({
+          data: [
+            {
+              name: "review",
+              template: "Review",
+              hints: [],
+            },
+          ],
+        }),
       },
       event: {
         subscribe: async () => ({
@@ -228,6 +265,102 @@ const advanceTestClock = (ms: number) =>
   TestClock.adjust(`${ms} millis`).pipe(Effect.andThen(Effect.yieldNow));
 
 it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
+  it.effect("parses native OpenCode agent mentions and commands", () =>
+    Effect.sync(() => {
+      const agents = new Map([
+        [
+          "explore",
+          {
+            name: "explore",
+            mode: "subagent" as const,
+            permission: [],
+            options: {},
+          },
+        ],
+      ]);
+      NodeAssert.deepEqual(toOpenCodeAgentParts("Ask @explore to inspect this", agents), [
+        {
+          type: "agent",
+          name: "explore",
+          source: { value: "@explore", start: 4, end: 12 },
+        },
+      ]);
+      NodeAssert.deepEqual(parseOpenCodeSlashCommand("/review staged files", new Set(["review"])), {
+        command: "review",
+        arguments: "staged files",
+      });
+    }),
+  );
+
+  it.effect("forces OpenCode's Plan agent and sends tagged subagents as native parts", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-opencode-plan");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Ask @explore to inspect this",
+        interactionMode: "plan",
+        modelSelection: createModelSelection(ProviderInstanceId.make("opencode"), "openai/gpt-5", [
+          { id: "agent", value: "build" },
+        ]),
+      });
+
+      NodeAssert.deepEqual(runtimeMock.state.permissionUpdates.at(-1), {
+        sessionID: "http://127.0.0.1:9999/session",
+        permission: [
+          { permission: "bash", pattern: "*", action: "ask" },
+          { permission: "edit", pattern: "*", action: "deny" },
+        ],
+      });
+      NodeAssert.deepEqual(runtimeMock.state.promptCalls.at(-1), {
+        sessionID: "http://127.0.0.1:9999/session",
+        model: { providerID: "openai", modelID: "gpt-5" },
+        agent: "plan",
+        parts: [
+          { type: "text", text: "Ask @explore to inspect this" },
+          {
+            type: "agent",
+            name: "explore",
+            source: { value: "@explore", start: 4, end: 12 },
+          },
+        ],
+      });
+      yield* adapter.stopSession(threadId);
+    }),
+  );
+
+  it.effect("runs discovered slash commands through OpenCode's command API", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-opencode-command");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({
+        threadId,
+        input: "/review staged files",
+        modelSelection: createModelSelection(ProviderInstanceId.make("opencode"), "openai/gpt-5"),
+      });
+      yield* Effect.yieldNow;
+
+      NodeAssert.deepEqual(runtimeMock.state.commandCalls.at(-1), {
+        sessionID: "http://127.0.0.1:9999/session",
+        command: "review",
+        arguments: "staged files",
+        model: "openai/gpt-5",
+      });
+      NodeAssert.deepEqual(runtimeMock.state.promptCalls, []);
+      yield* adapter.stopSession(threadId);
+    }),
+  );
+
   it.effect("reuses a configured OpenCode server URL instead of spawning a local server", () =>
     Effect.gen(function* () {
       const adapter = yield* OpenCodeAdapter;

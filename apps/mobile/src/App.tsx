@@ -21,7 +21,7 @@ import { useThemeColor } from "./lib/useThemeColor";
 import "../global.css";
 
 const appLinking = {
-  prefixes: [Linking.createURL("/"), "t3code://", "t3code-dev://", "t3code-preview://"],
+  prefixes: [Linking.createURL("/"), "r3code://", "r3code-dev://", "r3code-preview://"],
   // The Expo dev client launches the app via
   // <scheme>://expo-development-client/?url=<packager> — that URL addresses
   // the launcher, not app navigation. Without this filter it falls through

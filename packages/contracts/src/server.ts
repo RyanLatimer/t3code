@@ -91,6 +91,15 @@ export const ServerProviderSkill = Schema.Struct({
 });
 export type ServerProviderSkill = typeof ServerProviderSkill.Type;
 
+export const ServerProviderAgent = Schema.Struct({
+  name: TrimmedNonEmptyString,
+  description: Schema.optional(TrimmedNonEmptyString),
+  mode: Schema.Literals(["subagent", "primary", "all"]),
+  hidden: Schema.optional(Schema.Boolean),
+  color: Schema.optional(TrimmedNonEmptyString),
+});
+export type ServerProviderAgent = typeof ServerProviderAgent.Type;
+
 /**
  * Availability of a configured provider instance from the runtime's POV.
  *
@@ -187,6 +196,9 @@ export const ServerProvider = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
   skills: Schema.Array(ServerProviderSkill).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  // Optional so older cached snapshots remain decodable; consumers treat
+  // absence as an empty agent inventory.
+  agents: Schema.optional(Schema.Array(ServerProviderAgent)),
   versionAdvisory: Schema.optionalKey(ServerProviderVersionAdvisory),
   updateState: Schema.optionalKey(ServerProviderUpdateState),
 });

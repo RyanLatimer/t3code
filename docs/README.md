@@ -2,7 +2,7 @@
 
 - [Getting started](./getting-started/quick-start.md)
 - [Architecture](./architecture/overview.md)
-- [T3 Connect](./cloud/t3-connect-clerk.md)
+- [r3 code Connect](./cloud/r3-code-connect-clerk.md)
 - [Integrations](./integrations/source-control-providers.md)
 - [Mobile](./mobile/app.md)
 - [Operations](./operations/ci.md)

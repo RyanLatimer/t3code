@@ -141,6 +141,13 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
           displayName: "CI Debug",
         },
       ],
+      agents: [
+        {
+          name: "explore",
+          mode: "subagent",
+          description: "Search the codebase",
+        },
+      ],
     });
     const fallbackCodex = makeProvider(CODEX_DRIVER, {
       models: [
@@ -177,6 +184,7 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
         checkedAt: cachedCodex.checkedAt,
         slashCommands: cachedCodex.slashCommands,
         skills: cachedCodex.skills,
+        agents: cachedCodex.agents,
         message: cachedCodex.message,
       },
     );
@@ -193,7 +201,7 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       version: null,
       status: "disabled",
       auth: { status: "unknown" },
-      message: "Codex is disabled in T3 Code settings.",
+      message: "Codex is disabled in r3 code settings.",
     });
 
     assert.deepStrictEqual(

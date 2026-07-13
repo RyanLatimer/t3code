@@ -2,7 +2,10 @@ import {
   ProviderDriverKind,
   type ModelCapabilities,
   type OpenCodeSettings,
+  type ServerProviderAgent,
   type ServerProviderModel,
+  type ServerProviderSkill,
+  type ServerProviderSlashCommand,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Data from "effect/Data";
@@ -28,7 +31,7 @@ import type { Agent, ProviderListResponse } from "@opencode-ai/sdk/v2";
 const PROVIDER = ProviderDriverKind.make("opencode");
 const OPENCODE_PRESENTATION = {
   displayName: "OpenCode",
-  showInteractionModeToggle: false,
+  showInteractionModeToggle: true,
 } as const;
 const MINIMUM_OPENCODE_VERSION = "1.14.19";
 
@@ -252,6 +255,63 @@ function flattenOpenCodeModels(input: OpenCodeInventory): ReadonlyArray<ServerPr
   return models.toSorted((left, right) => left.name.localeCompare(right.name));
 }
 
+function openCodeSlashCommands(
+  input: OpenCodeInventory,
+): ReadonlyArray<ServerProviderSlashCommand> {
+  const seen = new Set<string>();
+  return (input.commands ?? []).flatMap((command) => {
+    const name = nonEmptyTrimmed(command.name)?.replace(/^\/+/, "");
+    if (!name || seen.has(name)) return [];
+    seen.add(name);
+    const hint = command.hints
+      .map((value) => value.trim())
+      .filter(Boolean)
+      .join(" ");
+    return [
+      {
+        name,
+        ...(nonEmptyTrimmed(command.description)
+          ? { description: nonEmptyTrimmed(command.description) }
+          : {}),
+        ...(hint ? { input: { hint } } : {}),
+      },
+    ];
+  });
+}
+
+function openCodeSkills(input: OpenCodeInventory): ReadonlyArray<ServerProviderSkill> {
+  return (input.skills ?? []).flatMap((skill) => {
+    const name = nonEmptyTrimmed(skill.name);
+    const path = nonEmptyTrimmed(skill.location);
+    if (!name || !path) return [];
+    const description = nonEmptyTrimmed(skill.description);
+    return [
+      {
+        name,
+        path,
+        enabled: true,
+        ...(description ? { description, shortDescription: description } : {}),
+      },
+    ];
+  });
+}
+
+function openCodeAgents(input: OpenCodeInventory): ReadonlyArray<ServerProviderAgent> {
+  return input.agents.flatMap((agent) => {
+    if (agent.hidden || agent.mode === "primary") return [];
+    return [
+      {
+        name: agent.name,
+        mode: agent.mode,
+        ...(nonEmptyTrimmed(agent.description)
+          ? { description: nonEmptyTrimmed(agent.description) }
+          : {}),
+        ...(nonEmptyTrimmed(agent.color) ? { color: nonEmptyTrimmed(agent.color) } : {}),
+      },
+    ];
+  });
+}
+
 export const makePendingOpenCodeProvider = (
   openCodeSettings: OpenCodeSettings,
 ): Effect.Effect<ServerProviderDraft> =>
@@ -277,8 +337,8 @@ export const makePendingOpenCodeProvider = (
           auth: { status: "unknown" },
           message:
             openCodeSettings.serverUrl.trim().length > 0
-              ? "OpenCode is disabled in T3 Code settings. A server URL is configured."
-              : "OpenCode is disabled in T3 Code settings.",
+              ? "OpenCode is disabled in r3 code settings. A server URL is configured."
+              : "OpenCode is disabled in r3 code settings.",
         },
       });
     }
@@ -352,8 +412,8 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
         status: "warning",
         auth: { status: "unknown" },
         message: isExternalServer
-          ? "OpenCode is disabled in T3 Code settings. A server URL is configured."
-          : "OpenCode is disabled in T3 Code settings.",
+          ? "OpenCode is disabled in r3 code settings. A server URL is configured."
+          : "OpenCode is disabled in r3 code settings.",
       },
     });
   }
@@ -381,7 +441,7 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
     if (!version) {
       return fallback(
         new Error(
-          `Unable to determine OpenCode version from \`opencode --version\` output. T3 Code requires OpenCode v${MINIMUM_OPENCODE_VERSION} or newer.`,
+          `Unable to determine OpenCode version from \`opencode --version\` output. r3 code requires OpenCode v${MINIMUM_OPENCODE_VERSION} or newer.`,
         ),
         null,
       );
@@ -448,6 +508,9 @@ export const checkOpenCodeProviderStatus = Effect.fn("checkOpenCodeProviderStatu
     enabled: true,
     checkedAt,
     models,
+    slashCommands: openCodeSlashCommands(inventoryExit.value),
+    skills: openCodeSkills(inventoryExit.value),
+    agents: openCodeAgents(inventoryExit.value),
     probe: {
       installed: true,
       version,

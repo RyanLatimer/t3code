@@ -44,29 +44,29 @@ function makeThread(
 describe("groupProjectsByRepository", () => {
   it("groups projects across environments by repository identity", () => {
     const repoIdentity = {
-      canonicalKey: "github.com/t3tools/t3code",
+      canonicalKey: "github.com/t3tools/r3code",
       locator: {
         source: "git-remote" as const,
         remoteName: "origin",
-        remoteUrl: "git@github.com:t3tools/t3code.git",
+        remoteUrl: "git@github.com:t3tools/r3code.git",
       },
       provider: "github",
       owner: "t3tools",
-      name: "t3code",
-      displayName: "T3 Code",
+      name: "r3code",
+      displayName: "r3 code",
     };
 
     const projects = [
       makeProject({
         environmentId: EnvironmentId.make("env-local"),
         id: ProjectId.make("project-local"),
-        title: "T3 Code",
+        title: "r3 code",
         repositoryIdentity: repoIdentity,
       }),
       makeProject({
         environmentId: EnvironmentId.make("env-staging"),
         id: ProjectId.make("project-staging"),
-        title: "T3 Code",
+        title: "r3 code",
         repositoryIdentity: repoIdentity,
       }),
     ];
@@ -94,9 +94,9 @@ describe("groupProjectsByRepository", () => {
 
     expect(groups).toHaveLength(1);
     expect(groups[0]).toMatchObject({
-      key: "github.com/t3tools/t3code",
-      title: "T3 Code",
-      subtitle: "t3tools/t3code",
+      key: "github.com/t3tools/r3code",
+      title: "r3 code",
+      subtitle: "t3tools/r3code",
       projectCount: 2,
       threadCount: 2,
     });
