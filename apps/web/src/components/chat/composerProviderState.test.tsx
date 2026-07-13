@@ -8,6 +8,7 @@ import {
 import {
   getComposerPromptInjectionState,
   getComposerProviderState,
+  resolveInteractionModeModelOptions,
   renderProviderTraitsMenuContent,
   renderProviderTraitsPicker,
 } from "./composerProviderState";
@@ -62,6 +63,26 @@ const ULTRATHINK_FRAME_CLASSES = {
 } as const;
 
 describe("getComposerProviderState", () => {
+  it("forces OpenCode's agent option to plan without overwriting the stored build choice", () => {
+    const stored = selections(["variant", "high"], ["agent", "build"]);
+
+    expect(
+      resolveInteractionModeModelOptions({
+        provider: ProviderDriverKind.make("opencode"),
+        interactionMode: "plan",
+        modelOptions: stored,
+      }),
+    ).toEqual(selections(["variant", "high"], ["agent", "plan"]));
+    expect(stored).toEqual(selections(["variant", "high"], ["agent", "build"]));
+    expect(
+      resolveInteractionModeModelOptions({
+        provider: ProviderDriverKind.make("opencode"),
+        interactionMode: "default",
+        modelOptions: stored,
+      }),
+    ).toBe(stored);
+  });
+
   it("derives a stable prompt injection state for ordinary prompt edits", () => {
     expect(getComposerPromptInjectionState("Investigate this failure")).toBe("none");
     expect(getComposerPromptInjectionState("Ultrathink:\nInvestigate this failure")).toBe(

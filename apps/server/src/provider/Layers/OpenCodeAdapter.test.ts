@@ -67,6 +67,19 @@ const runtimeMock = {
     closeError: null as Error | null,
     messages: [] as MessageEntry[],
     subscribedEvents: [] as unknown[],
+    subscribedEventGate: null as null | {
+      readonly promise: Promise<void>;
+      readonly release: () => void;
+    },
+    fileReadCalls: [] as string[],
+    questionReplies: [] as Array<unknown>,
+  },
+  deferSubscribedEvents() {
+    let release = () => {};
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.state.subscribedEventGate = { promise, release };
   },
   reset() {
     this.state.startCalls.length = 0;
@@ -82,6 +95,9 @@ const runtimeMock = {
     this.state.closeError = null;
     this.state.messages = [];
     this.state.subscribedEvents = [];
+    this.state.subscribedEventGate = null;
+    this.state.fileReadCalls.length = 0;
+    this.state.questionReplies.length = 0;
   },
 };
 
@@ -195,9 +211,28 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
           ],
         }),
       },
+      file: {
+        read: async ({ path }: { path: string }) => {
+          runtimeMock.state.fileReadCalls.push(path);
+          return {
+            data: {
+              type: "text",
+              content: "# Implementation plan\n\n1. Inspect the API\n2. Add the endpoint",
+            },
+          };
+        },
+      },
+      question: {
+        reply: async (input: unknown) => {
+          runtimeMock.state.questionReplies.push(input);
+        },
+      },
       event: {
         subscribe: async () => ({
           stream: (async function* () {
+            if (runtimeMock.state.subscribedEventGate) {
+              await runtimeMock.state.subscribedEventGate.promise;
+            }
             for (const event of runtimeMock.state.subscribedEvents) {
               yield event;
             }
@@ -332,6 +367,144 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       });
       yield* adapter.stopSession(threadId);
     }),
+  );
+
+  it.effect(
+    "publishes OpenCode plans and implementation todos into the shared plan UI events",
+    () =>
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const sessionID = "http://127.0.0.1:9999/session";
+        const planThreadId = asThreadId("thread-opencode-proposed-plan");
+        runtimeMock.state.subscribedEvents = [
+          {
+            id: "event-plan-tool",
+            type: "message.part.updated",
+            properties: {
+              sessionID,
+              part: {
+                id: "part-plan-exit",
+                sessionID,
+                messageID: "message-plan",
+                type: "tool",
+                callID: "call-plan-exit",
+                tool: "plan_exit",
+                state: {
+                  status: "running",
+                  input: {},
+                  title: "Finish plan",
+                  time: { start: 1_700_000_000_000 },
+                },
+              },
+            },
+          },
+          {
+            id: "event-plan-question",
+            type: "question.asked",
+            properties: {
+              id: "question-plan-exit",
+              sessionID,
+              questions: [
+                {
+                  header: "Plan complete",
+                  question:
+                    "Plan at /tmp/opencode-plan.md is complete. Would you like to switch to build agent and start implementing?",
+                  options: [
+                    { label: "Yes", description: "Start implementing" },
+                    { label: "No", description: "Stay in plan mode" },
+                  ],
+                },
+              ],
+              tool: { messageID: "message-plan", callID: "call-plan-exit" },
+            },
+          },
+        ];
+        runtimeMock.deferSubscribedEvents();
+        const proposedPlanFiber = yield* adapter.streamEvents.pipe(
+          Stream.filter((event) => event.type === "turn.proposed.completed"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("opencode"),
+          threadId: planThreadId,
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({
+          threadId: planThreadId,
+          input: "Create an implementation plan",
+          interactionMode: "plan",
+          modelSelection: createModelSelection(ProviderInstanceId.make("opencode"), "openai/gpt-5"),
+        });
+        runtimeMock.state.subscribedEventGate?.release();
+
+        const proposedEvents = Array.from(
+          yield* Fiber.join(proposedPlanFiber).pipe(Effect.timeout("1 second")),
+        );
+        const proposedEvent = proposedEvents[0];
+        NodeAssert.equal(proposedEvent?.type, "turn.proposed.completed");
+        if (proposedEvent?.type === "turn.proposed.completed") {
+          NodeAssert.equal(
+            proposedEvent.payload.planMarkdown,
+            "# Implementation plan\n\n1. Inspect the API\n2. Add the endpoint",
+          );
+        }
+        NodeAssert.deepEqual(runtimeMock.state.fileReadCalls, ["/tmp/opencode-plan.md"]);
+        NodeAssert.deepEqual(runtimeMock.state.questionReplies, [
+          { requestID: "question-plan-exit", answers: [["No"]] },
+        ]);
+        yield* adapter.stopSession(planThreadId);
+
+        const buildThreadId = asThreadId("thread-opencode-implementation-tasks");
+        runtimeMock.state.subscribedEvents = [
+          {
+            id: "event-build-todos",
+            type: "todo.updated",
+            properties: {
+              sessionID,
+              todos: [
+                { content: "Inspect the API", status: "completed", priority: "high" },
+                { content: "Add the endpoint", status: "in_progress", priority: "high" },
+              ],
+            },
+          },
+        ];
+        runtimeMock.deferSubscribedEvents();
+        const taskPlanFiber = yield* adapter.streamEvents.pipe(
+          Stream.filter((event) => event.type === "turn.plan.updated"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+
+        yield* adapter.startSession({
+          provider: ProviderDriverKind.make("opencode"),
+          threadId: buildThreadId,
+          runtimeMode: "full-access",
+        });
+        yield* adapter.sendTurn({
+          threadId: buildThreadId,
+          input: "Implement the approved plan",
+          interactionMode: "default",
+          modelSelection: createModelSelection(ProviderInstanceId.make("opencode"), "openai/gpt-5"),
+        });
+        runtimeMock.state.subscribedEventGate?.release();
+
+        const taskEvents = Array.from(
+          yield* Fiber.join(taskPlanFiber).pipe(Effect.timeout("1 second")),
+        );
+        const taskEvent = taskEvents[0];
+        NodeAssert.equal(taskEvent?.type, "turn.plan.updated");
+        if (taskEvent?.type === "turn.plan.updated") {
+          NodeAssert.deepEqual(taskEvent.payload.plan, [
+            { step: "Inspect the API", status: "completed" },
+            { step: "Add the endpoint", status: "inProgress" },
+          ]);
+        }
+        yield* adapter.stopSession(buildThreadId);
+      }),
   );
 
   it.effect("runs discovered slash commands through OpenCode's command API", () =>

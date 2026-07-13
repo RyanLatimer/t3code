@@ -80,6 +80,7 @@ import { searchSlashCommandItems } from "./composerSlashCommandSearch";
 import {
   getComposerPromptInjectionState,
   getComposerProviderState,
+  resolveInteractionModeModelOptions,
   renderProviderTraitsMenuContent,
   renderProviderTraitsPicker,
 } from "./composerProviderState";
@@ -790,6 +791,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     () => getComposerPromptInjectionState(prompt),
     [prompt],
   );
+  const interactionModeModelOptions = useMemo(
+    () =>
+      resolveInteractionModeModelOptions({
+        provider: selectedProvider,
+        interactionMode,
+        modelOptions: composerModelOptions?.[selectedInstanceId],
+      }),
+    [composerModelOptions, interactionMode, selectedInstanceId, selectedProvider],
+  );
   const composerProviderState = useMemo(
     () =>
       getComposerProviderState({
@@ -797,11 +807,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         model: selectedModel,
         models: selectedProviderModels,
         promptInjectionState: composerPromptInjectionState,
-        modelOptions: composerModelOptions?.[selectedInstanceId],
+        modelOptions: interactionModeModelOptions,
       }),
     [
-      composerModelOptions,
       composerPromptInjectionState,
+      interactionModeModelOptions,
       selectedInstanceId,
       selectedModel,
       selectedProvider,
@@ -1124,7 +1134,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ...(routeKind === "draft" && draftId ? { draftId } : {}),
     model: selectedModel,
     models: selectedProviderModels,
-    modelOptions: composerModelOptions?.[selectedInstanceId],
+    modelOptions: interactionModeModelOptions ?? undefined,
     prompt,
     onPromptChange: setPromptFromTraits,
   });
@@ -1135,7 +1145,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ...(routeKind === "draft" && draftId ? { draftId } : {}),
     model: selectedModel,
     models: selectedProviderModels,
-    modelOptions: composerModelOptions?.[selectedInstanceId],
+    modelOptions: interactionModeModelOptions ?? undefined,
     prompt,
     onPromptChange: setPromptFromTraits,
   });

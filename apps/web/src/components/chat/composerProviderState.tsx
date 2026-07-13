@@ -27,6 +27,21 @@ export type ComposerProviderStateInput = {
 
 export type ComposerPromptInjectionState = "none" | "ultrathink";
 
+export function resolveInteractionModeModelOptions(input: {
+  provider: ProviderDriverKind;
+  interactionMode: "default" | "plan";
+  modelOptions: ReadonlyArray<ProviderOptionSelection> | null | undefined;
+}): ReadonlyArray<ProviderOptionSelection> | null | undefined {
+  if (input.provider !== "opencode" || input.interactionMode !== "plan") {
+    return input.modelOptions;
+  }
+
+  return [
+    ...(input.modelOptions ?? []).filter((selection) => selection.id !== "agent"),
+    { id: "agent", value: "plan" },
+  ];
+}
+
 export type ComposerProviderState = {
   provider: ProviderDriverKind;
   promptEffort: string | null;
